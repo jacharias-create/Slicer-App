@@ -1,7 +1,7 @@
 // Offline cache with self-healing updates.
 // Bump VERSION on every deploy that changes app code: old caches are deleted
 // on activate, and clients reload once (see main.jsx controllerchange).
-const VERSION = 'slicer-v5-20261230-stress'
+const VERSION = 'slicer-v6-20261230-stress-capture'
 const CACHE = VERSION
 self.addEventListener('install', (e) => { self.skipWaiting() })
 self.addEventListener('activate', (e) => {

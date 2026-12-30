@@ -270,6 +270,20 @@ export function solveStress(vox, config, onProgress) {
     pos[n*3+2] = origin[2] + (z + 0.5) * h
     if (fixedTest(x, y, z, dims)) fixed[n] = 1
   })
+  if (config.fixed === 'point' && config.fixedPoint) {
+    // Tap-picked fixed point: hold nodes within a small radius of it.
+    const size0 = [nx*h, ny*h, nz*h]
+    const fp = config.fixedPoint.map((f, a) => origin[a] + f * size0[a])
+    let bestD = 1e18
+    for (let n = 0; n < N; n++) {
+      const d = (pos[n*3]-fp[0])**2 + (pos[n*3+1]-fp[1])**2 + (pos[n*3+2]-fp[2])**2
+      if (d < bestD) bestD = d
+    }
+    const radius = Math.max(1.8 * h, Math.sqrt(bestD) + 0.6 * h)
+    fixed.fill(0)
+    for (let n = 0; n < N; n++)
+      if (Math.hypot(pos[n*3]-fp[0], pos[n*3+1]-fp[1], pos[n*3+2]-fp[2]) <= radius) fixed[n] = 1
+  }
   if (!fixed.some(f => f)) throw new Error('No fixed voxels on that face — pick another fixed face.')
   // Bonds
   const bA = [], bB = [], bK = [], bDir = []

@@ -34,6 +34,8 @@ export default function App() {
   const [savedPresets, setSavedPresets] = useState(() => load(LS_PRESETS, []))
   const [tab, setTab] = useState('settings')
   const [file, setFile] = useState(null)          // {name, data:ArrayBuffer} | File
+  const [stressFile, setStressFile] = useState(null) // mesh bytes for stress tab (any import route)
+  const [stressSource, setStressSource] = useState('')
   const [mountKey, setMountKey] = useState(0)     // remount viewer to import / cancel
   const [sliceToken, setSliceToken] = useState(0)
   const [slicing, setSlicing] = useState(false)
@@ -94,6 +96,7 @@ export default function App() {
     if (!f) return
     const buf = await f.arrayBuffer()
     setFile({ name: f.name, data: buf })
+    setStressFile({ name: f.name, data: buf }); setStressSource('Open STL/3MF')
     setAnalysis(/\.stl$/i.test(f.name) ? analyzeStl(buf) : null)
     setResult(null); setPreviewMode('viewer'); setPreviewCrashed(false); setThinInfo(null); setThinnedGcode(null)
     setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
@@ -104,6 +107,7 @@ export default function App() {
     const f = testPartFile()
     const buf = await f.arrayBuffer()
     setFile({ name: f.name, data: buf })
+    setStressFile({ name: f.name, data: buf }); setStressSource('Test part')
     setAnalysis(analyzeStl(buf))
     setResult(null); setPreviewMode('viewer'); setPreviewCrashed(false); setThinInfo(null); setThinnedGcode(null)
     setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
@@ -171,6 +175,53 @@ export default function App() {
     el.addEventListener('webglcontextlost', onLost, true)
     return () => el.removeEventListener('webglcontextlost', onLost, true)
   }, [previewMode, mountKey])
+
+  // Capture mesh bytes from the viewer's OWN import routes (toolbar STL/Add
+  // buttons, File > Open, drag-drop). The viewer API exposes no geometry and
+  // renders in shadow DOM (event.target is retargeted to the host), but a
+  // capture-phase listener on the container sees the real file input via
+  // composedPath() before the viewer clears it. Without this, stress tab was
+  // a dead end for viewer-loaded models (Jake, 2026-12-30).
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const MODEL_RE = /\.(stl|3mf|obj)$/i // formats the stress solver can parse
+    const capture = async (files, route) => {
+      const list = [...(files || [])]
+      const f = list.find((x) => MODEL_RE.test(x.name))
+      if (!f) return
+      if (f.size > 64 * 1024 * 1024) { setNotice(`⚠ ${f.name} is over 64MB — stress test can't hold it in memory.`); return }
+      try {
+        const buf = await f.arrayBuffer()
+        setStressFile({ name: f.name, data: buf })
+        setStressSource(route)
+        if (list.length > 1) setNotice(`Stress test will use ${f.name} (first model file).`)
+      } catch { /* viewer still has it; stress tab will say mesh missing */ }
+    }
+    const onChange = (e) => {
+      const input = (e.composedPath?.() || []).find((n) => n?.tagName === 'INPUT' && n.type === 'file')
+      if (input?.files?.length) capture(input.files, 'viewer toolbar import')
+    }
+    const onDrop = (e) => { if (e.dataTransfer?.files?.length) capture(e.dataTransfer.files, 'drag & drop') }
+    // The change event does NOT cross the viewer's shadow boundary to outside
+    // listeners (verified headless), so attach inside every shadow root in
+    // the viewport, and re-scan on DOM changes (viewer remounts on cancel /
+    // preview restore create fresh shadow hosts).
+    const wired = new WeakSet()
+    const wire = (root) => {
+      if (!root) return
+      if (!wired.has(root)) {
+        wired.add(root)
+        root.addEventListener?.('change', onChange, true)
+        root.addEventListener?.('drop', onDrop, true)
+      }
+      root.querySelectorAll?.('*').forEach((n) => { if (n.shadowRoot) wire(n.shadowRoot) })
+    }
+    wire(el)
+    const mo = new MutationObserver(() => wire(el))
+    mo.observe(el, { childList: true, subtree: true })
+    return () => mo.disconnect()
+  }, [])
 
   const showThinnedPreview = () => {
     if (!result?.gcode) return
@@ -362,7 +413,7 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'stress' && <StressPanel file={file} settings={settings} sliceResult={result} sliceSettings={sliceSettings} />}
+        {tab === 'stress' && <StressPanel file={stressFile || file} meshSource={stressSource} settings={settings} sliceResult={result} sliceSettings={sliceSettings} onOpen={() => fileInput.current?.click()} onTestPart={loadTestPart} />}
 
         {tab === 'presets' && (
           <div>
@@ -402,7 +453,7 @@ export default function App() {
             <h3>Honest status</h3>
             <ul>
               <li><strong>Implemented:</strong> real OrcaSlicer WASM kernel slicing in-browser (three-slicer), STL/3MF/OBJ import, plate placement, multi-printer presets, editable basics, tree/normal supports, layer preview with feature colors, G-code download, local preset saving, PWA offline cache, stress testing (voxel-lattice estimate: push/pull/weight, raw + sliced walls/infill, material presets, heatmap, safety factor, compare runs).</li>
-              <li><strong>Partial:</strong> support painting exists in the viewer brush tools but is untested by us on phone; geometry tips analyze binary STL only; cancel restarts the viewer; no COLPIC preview embed yet (Neptune screen preview needs the server-side step). Stress test is a simplified estimate (bbox load/fixed faces, 3MF component transforms not applied, models loaded via viewer toolbar not accessible to it) — compare orientations/settings, don't certify parts with it.</li>
+              <li><strong>Partial:</strong> support painting exists in the viewer brush tools but is untested by us on phone; geometry tips analyze binary STL only; cancel restarts the viewer; no COLPIC preview embed yet (Neptune screen preview needs the server-side step). Stress test is a simplified estimate (bbox load/fixed faces, 3MF component transforms not applied, viewer move/rotate/scale not reflected in the captured mesh) — compare orientations/settings, don't certify parts with it.</li>
               <li><strong>Planned:</strong> weak-layer analyzer migration from Mobile CAD, send-to-slicer from Mobile CAD, server-side Orca fallback for huge plates.</li>
             </ul>
             <h3>License</h3>

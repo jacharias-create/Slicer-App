@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import * as THREE from 'three'
-import { MATERIALS } from './stress.js'
+import { MATERIALS, parseMesh, parse3mf, meshBounds } from './stress.js'
 
 const LB = 4.44822
 const LOAD_PRESETS = {
@@ -18,7 +18,7 @@ function colorFor(t) { // blue -> green -> yellow -> red
   return c
 }
 
-export default function StressPanel({ file, settings, sliceResult, sliceSettings }) {
+export default function StressPanel({ file, meshSource, settings, sliceResult, sliceSettings, onOpen, onTestPart }) {
   const [mode, setMode] = useState('sliced')
   const [materialId, setMaterialId] = useState('petg')
   const [mat, setMat] = useState({ ...MATERIALS[0] })
@@ -36,6 +36,12 @@ export default function StressPanel({ file, settings, sliceResult, sliceSettings
   const [previous, setPrevious] = useState(null)
   const [error, setError] = useState('')
   const [heatMode, setHeatMode] = useState('fail')
+  const [pickMode, setPickMode] = useState('load') // tap on model sets load|fixed point
+  const [fixedPoint, setFixedPoint] = useState([0.5, 0.5, 0])
+  const pickModeRef = useRef('load')
+  pickModeRef.current = pickMode
+  const previewRef = useRef(null)
+  const previewScene = useRef(null)
   const workerRef = useRef(null)
   const canvasRef = useRef(null)
   const viewRef = useRef({ theta: 0.7, phi: 1.0, dist: 3.2 })
@@ -76,10 +82,87 @@ export default function StressPanel({ file, settings, sliceResult, sliceSettings
     const buffer = file.data.slice(0)
     worker.postMessage({
       name: file.name, buffer, maxDim,
-      config: { material: mat, mode, slice: sliceCfg, loadPoint, loadDir, forceN, fixed, layerAxis },
+      config: { material: mat, mode, slice: sliceCfg, loadPoint, loadDir, forceN, fixed, fixedPoint, layerAxis },
     }, [buffer])
   }
   const cancel = () => { workerRef.current?.terminate(); setRunning(false); setProgress(null); setError('Solve cancelled.') }
+
+  // Model preview with tap-to-pick load/fixed point (before running).
+  useEffect(() => {
+    if (!file || !previewRef.current) return
+    let dead = false, cleanup = null
+    ;(async () => {
+      let tris = parseMesh(file.name, file.data.slice(0))
+      if (!tris && /\.3mf$/i.test(file.name)) tris = await parse3mf(file.data.slice(0))
+      if (dead || !tris || !previewRef.current) return
+      const { min, size } = meshBounds(tris)
+      const triCount = tris.length / 9
+      const stride = Math.max(1, Math.ceil(triCount / 60000))
+      const posArr = new Float32Array(Math.ceil(triCount / stride) * 9)
+      let w = 0
+      for (let i = 0; i < triCount; i += stride) { posArr.set(tris.subarray(i * 9, i * 9 + 9), w); w += 9 }
+      const canvas = previewRef.current
+      const renderer = new THREE.WebGLRenderer({ canvas, antialias: false })
+      const scene = new THREE.Scene(); scene.background = new THREE.Color(0x111827)
+      const camera = new THREE.PerspectiveCamera(45, canvas.clientWidth / canvas.clientHeight, 0.1, 5000)
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(posArr.subarray(0, w), 3))
+      geo.computeVertexNormals()
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0x60a5fa, flatShading: true, side: THREE.DoubleSide }))
+      scene.add(mesh)
+      scene.add(new THREE.AmbientLight(0xffffff, 0.7))
+      const dl = new THREE.DirectionalLight(0xffffff, 1.6); dl.position.set(1, -1, 2); scene.add(dl)
+      const R = Math.max(...size), center = new THREE.Vector3(min[0]+size[0]/2, min[1]+size[1]/2, min[2]+size[2]/2)
+      const mk = (color) => { const m = new THREE.Mesh(new THREE.SphereGeometry(R * 0.035, 16, 12), new THREE.MeshBasicMaterial({ color })); scene.add(m); return m }
+      const loadMarker = mk(0xef4444), fixedMarker = mk(0x22c55e)
+      const place = (marker, frac) => marker.position.set(min[0]+frac[0]*size[0], min[1]+frac[1]*size[1], min[2]+frac[2]*size[2])
+      const view = { theta: 0.7, phi: 1.0, dist: 3.2 }
+      const draw = () => {
+        camera.position.set(center.x + R*view.dist*Math.sin(view.phi)*Math.cos(view.theta),
+          center.y + R*view.dist*Math.sin(view.phi)*Math.sin(view.theta), center.z + R*view.dist*Math.cos(view.phi))
+        camera.up.set(0, 0, 1); camera.lookAt(center)
+        renderer.setSize(canvas.clientWidth, canvas.clientHeight, false)
+        renderer.render(scene, camera)
+      }
+      previewScene.current = { place, loadMarker, fixedMarker, draw }
+      place(loadMarker, loadPoint); place(fixedMarker, fixedPoint); draw()
+      let drag = null
+      const down = (e) => { drag = { x: e.clientX, y: e.clientY, moved: 0 } }
+      const move = (e) => {
+        if (!drag) return
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y
+        drag.moved += Math.abs(dx) + Math.abs(dy); drag.x = e.clientX; drag.y = e.clientY
+        view.theta -= dx * 0.01; view.phi = Math.max(0.15, Math.min(2.9, view.phi - dy * 0.01)); draw()
+      }
+      const up = (e) => {
+        if (drag && drag.moved < 8) { // tap: pick point on surface
+          const rect = canvas.getBoundingClientRect()
+          const ndc = new THREE.Vector2(((e.clientX-rect.left)/rect.width)*2-1, -((e.clientY-rect.top)/rect.height)*2+1)
+          const ray = new THREE.Raycaster(); ray.setFromCamera(ndc, camera)
+          const hit = ray.intersectObject(mesh)[0]
+          if (hit) {
+            const frac = [0,1,2].map(a => Math.max(0, Math.min(1, (hit.point.getComponent(a) - min[a]) / size[a])))
+            if (pickModeRef.current === 'fixed') { setFixedPoint(frac); setFixed('point') }
+            else { setLoadPoint(frac); setLoadPreset('custom') }
+          }
+        }
+        drag = null
+      }
+      canvas.addEventListener('pointerdown', down); canvas.addEventListener('pointermove', move)
+      canvas.addEventListener('pointerup', up)
+      cleanup = () => { canvas.removeEventListener('pointerdown', down); canvas.removeEventListener('pointermove', move)
+        canvas.removeEventListener('pointerup', up); geo.dispose(); mesh.material.dispose(); renderer.dispose() }
+    })()
+    return () => { dead = true; cleanup?.() }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file])
+
+  // Keep markers synced with sliders/presets/picks.
+  useEffect(() => {
+    const s = previewScene.current
+    if (!s) return
+    s.place(s.loadMarker, loadPoint); s.place(s.fixedMarker, fixedPoint); s.draw()
+  }, [loadPoint, fixedPoint])
 
   // Heatmap render (instanced voxel boxes, drag orbit, tap = pick load point)
   useEffect(() => {
@@ -162,7 +245,27 @@ export default function StressPanel({ file, settings, sliceResult, sliceSettings
   return (
     <div>
       <p className="hint">Simplified voxel-lattice estimate for comparing orientation / walls / infill — <strong>not certification</strong>. Calibrated vs analytic cantilever (deflection ~0–6%, stress ~6% at fine grid; coarse grid reads stiff). Load/fixed faces are bbox-based; tap the heatmap to move the load point.</p>
-      {!file && <p className="notice">Load a part with Open STL/3MF or Test part — stress test needs the mesh. (Models loaded via the viewer toolbar aren't accessible here.)</p>}
+      {file
+        ? <p className="hint">Mesh: <strong>{file.name}</strong>{meshSource ? ` (via ${meshSource})` : ''}. Viewer move/rotate/scale isn't reflected — solver uses the file as-is.</p>
+        : (
+          <div className="warnbox">
+            <strong>No mesh yet — stress test needs the model file.</strong> Load one here, or via the viewer's toolbar / drag-drop (those are captured automatically now).
+            <div className="actions">
+              <button className="primary" onClick={onOpen}>📂 Open STL/3MF</button>
+              <button onClick={onTestPart}>Test part</button>
+            </div>
+          </div>
+        )}
+      {file && (
+        <div>
+          <canvas ref={previewRef} className="stress-canvas" />
+          <div className="actions">
+            <button className={pickMode==='load'?'on':''} onClick={() => setPickMode('load')}>🔴 Tap sets load point</button>
+            <button className={pickMode==='fixed'?'on':''} onClick={() => setPickMode('fixed')}>🟢 Tap sets fixed point</button>
+          </div>
+          <p className="hint">Drag to orbit · tap the part to place the {pickMode === 'load' ? 'red load' : 'green fixed'} point. Sliders below stay in sync.</p>
+        </div>
+      )}
       <div className="grid">
         <Field label="Part version">
           <select value={mode} onChange={e => setMode(e.target.value)}>
@@ -206,7 +309,7 @@ export default function StressPanel({ file, settings, sliceResult, sliceSettings
             <option value="base">Base (bottom)</option><option value="corners">Base corners (mount-ish)</option>
             <option value="back">Back (−Y)</option><option value="front">Front (+Y)</option>
             <option value="left">Left end (−X)</option><option value="right">Right end (+X)</option>
-            <option value="top">Top</option>
+            <option value="top">Top</option><option value="point">Tapped fixed point 🟢</option>
           </select>
         </Field>
         <Field label="Grid resolution">
@@ -240,9 +343,10 @@ export default function StressPanel({ file, settings, sliceResult, sliceSettings
       {mode === 'sliced' && <p className="hint">Sliced model: {sliceCfg.walls} walls, {sliceCfg.infill}% infill, {sliceCfg.layerHeight}mm layers — {sliceCfg.source}. Shell voxels full density, interior scaled by infill; layer-normal tension checked vs Z strength.</p>}
       <div className="actions">
         {!running
-          ? <button className="primary" disabled={!file} onClick={run}>▶ Run stress test</button>
+          ? <button className="primary" disabled={!file} title={file ? '' : 'Load a model file first'} onClick={run}>▶ Run stress test</button>
           : <button className="danger" onClick={cancel}>Cancel solve</button>}
       </div>
+      {!file && !running && <p className="hint">Run is disabled until a model file is loaded — use Open STL/3MF or Test part above.</p>}
       {running && progress && (
         <div className="progress"><div className="bar"><div style={{ width: `${progress.pct}%` }} /></div>
         <span>{progress.stage} {progress.pct}%</span></div>
