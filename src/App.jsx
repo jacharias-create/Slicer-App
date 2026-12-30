@@ -25,7 +25,7 @@ const fmtTime = (s) => {
 
 export default function App() {
   const [printerId, setPrinterId] = useState(() => load(LS_PRINTER, 'neptune4'))
-  const [settings, setSettings] = useState(() => load(LS_SETTINGS, PRINTERS[0].settings))
+  const [settings, setSettings] = useState(() => { const s = load(LS_SETTINGS, PRINTERS[0].settings); return s.support_style === 'tree_strong' ? { ...s, support_style: 'default' } : s })
   const [savedPresets, setSavedPresets] = useState(() => load(LS_PRESETS, []))
   const [tab, setTab] = useState('settings')
   const [file, setFile] = useState(null)          // {name, data:ArrayBuffer} | File
@@ -39,10 +39,26 @@ export default function App() {
   const [analysis, setAnalysis] = useState(null)
   const [presetName, setPresetName] = useState('')
   const fileInput = useRef(null)
+  const [bigMeshWarn, setBigMeshWarn] = useState(false)
+  const [elapsed, setElapsed] = useState(0)
+  const [staleFor, setStaleFor] = useState(0)
+  const sliceStart = useRef(0)
+  const lastProgress = useRef({ value: 0, at: 0 })
 
   useEffect(() => { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)) }, [settings])
   useEffect(() => { localStorage.setItem(LS_PRESETS, JSON.stringify(savedPresets)) }, [savedPresets])
   useEffect(() => { localStorage.setItem(LS_PRINTER, JSON.stringify(printerId)) }, [printerId])
+
+  useEffect(() => {
+    if (!slicing) { setElapsed(0); setStaleFor(0); return }
+    sliceStart.current = Date.now()
+    lastProgress.current = { value: 0, at: Date.now() }
+    const iv = setInterval(() => {
+      setElapsed(Math.round((Date.now() - sliceStart.current) / 1000))
+      setStaleFor(Math.round((Date.now() - lastProgress.current.at) / 1000))
+    }, 1000)
+    return () => clearInterval(iv)
+  }, [slicing])
 
   const printer = PRINTERS.find((p) => p.id === printerId) || PRINTERS[0]
   const bed = useMemo(() => {
@@ -82,7 +98,7 @@ export default function App() {
 
   const onEvent = (e) => {
     if (e.type === 'slicing') { setSlicing(e.value); if (!e.value) { setProgress(0); setRate(0) } }
-    else if (e.type === 'progress') setProgress(e.value)
+    else if (e.type === 'progress') { setProgress(e.value); if (Math.abs(e.value - lastProgress.current.value) > 0.001) lastProgress.current = { value: e.value, at: Date.now() } }
     else if (e.type === 'sliceRate') setRate(e.value)
     else if (e.type === 'error') setNotice(`⚠ ${e.value}`)
     else if (e.type === 'notice') setNotice(e.value)
@@ -107,6 +123,16 @@ export default function App() {
     setNotice('Slice cancelled.')
   }
 
+  const triangles = analysis?.triangles || 0
+  const treeSupports = settings.enable_support && settings.support_type === 'tree(auto)'
+  const startSlice = (force = false) => {
+    if (!force && triangles > 300000 && treeSupports) { setBigMeshWarn(true); return }
+    setBigMeshWarn(false)
+    setSliceToken((t) => t + 1)
+  }
+  const stage = progress < 0.355 ? 'Contours + toolpaths (pass 1)'
+    : progress < 0.865 ? 'Generating supports — % is an estimate and can sit at 84% while it works'
+    : 'Writing G-code layers'
   const set = (key, value) => setSettings((s) => ({ ...s, [key]: value }))
   const setArr = (key, value) => setSettings((s) => ({ ...s, [key]: [value] }))
   const num = (key, d) => (Array.isArray(settings[key]) ? settings[key][0] : settings[key]) ?? d
@@ -156,7 +182,7 @@ export default function App() {
           onChange={(e) => { importFile(e.target.files?.[0]); e.target.value = '' }} />
         <button onClick={loadTestPart}>Test part</button>
         {!slicing
-          ? <button className="primary" disabled={!file} onClick={() => setSliceToken((t) => t + 1)}>Slice</button>
+          ? <button className="primary" disabled={!file} onClick={() => startSlice()}>Slice</button>
           : <button className="danger" onClick={cancel}>Cancel</button>}
         <button disabled={!result?.gcode} onClick={download}>⬇ G-code</button>
       </div>
@@ -164,7 +190,26 @@ export default function App() {
       {slicing && (
         <div className="progress">
           <div className="bar"><div style={{ width: `${Math.round(progress * 100)}%` }} /></div>
-          <span>Slicing… {Math.round(progress * 100)}%{rate ? ` · ${rate.toFixed(0)} layers/s` : ''}</span>
+          <span>Slicing… {Math.round(progress * 100)}% · {stage} · {elapsed}s elapsed{rate ? ` · ${rate.toFixed(0)} layers/s` : ''}</span>
+        </div>
+      )}
+      {slicing && staleFor >= 45 && (
+        <div className="warnbox">
+          <strong>No progress change for {staleFor}s.</strong> Tree-support generation on big meshes can grind for minutes in-browser (it saturates at 84%). You can keep waiting, or cancel and retry with normal supports — much faster on large parts.
+          <div className="actions">
+            <button onClick={() => { cancel(); setSettings((s) => ({ ...s, enable_support: 1, support_type: 'normal(auto)', support_style: 'grid' })); setNotice('Switched to normal supports — tap Slice to retry.') }}>Cancel &amp; switch to normal supports</button>
+            <button onClick={() => { lastProgress.current.at = Date.now(); setStaleFor(0) }}>Keep waiting</button>
+          </div>
+        </div>
+      )}
+      {bigMeshWarn && !slicing && (
+        <div className="warnbox">
+          <strong>Big mesh: {triangles.toLocaleString()} triangles.</strong> Tree supports on meshes this size can take minutes in-browser and appear stuck at 84% (support phase). Normal supports sliced this class of part far faster in testing. For a production print, server-side slicing via Muse (desktop Orca, tree-strong, preview embed) is still the best route — send Muse the file.
+          <div className="actions">
+            <button className="primary" onClick={() => { setSettings((s) => ({ ...s, enable_support: 1, support_type: 'normal(auto)', support_style: 'grid' })); setBigMeshWarn(false); setTimeout(() => setSliceToken((t) => t + 1), 50) }}>Slice with normal supports</button>
+            <button onClick={() => startSlice(true)}>Continue with tree</button>
+            <button onClick={() => setBigMeshWarn(false)}>Not now</button>
+          </div>
         </div>
       )}
       {notice && <p className="notice">{notice}</p>}
@@ -196,10 +241,10 @@ export default function App() {
               </select>
             </Field>
             <Field label="Supports">
-              <select value={!settings.enable_support ? 'off' : (settings.support_style === 'tree_strong' || settings.support_type === 'tree(auto)' ? 'tree' : 'normal')}
+              <select value={!settings.enable_support ? 'off' : (settings.support_type === 'tree(auto)' ? 'tree' : 'normal')}
                 onChange={(e) => {
                   if (e.target.value === 'off') set('enable_support', 0)
-                  else if (e.target.value === 'tree') setSettings((s) => ({ ...s, enable_support: 1, support_type: 'tree(auto)', support_style: 'tree_strong' }))
+                  else if (e.target.value === 'tree') setSettings((s) => ({ ...s, enable_support: 1, support_type: 'tree(auto)', support_style: 'default' }))
                   else setSettings((s) => ({ ...s, enable_support: 1, support_type: 'normal(auto)', support_style: 'grid' }))
                 }}>
                 <option value="tree">Tree</option><option value="normal">Normal/grid</option><option value="off">Off</option>

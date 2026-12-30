@@ -27,7 +27,10 @@ const process = {
   sparse_infill_pattern: 'gyroid',
   enable_support: 1,
   support_type: 'tree(auto)',
-  support_style: 'tree_strong',
+  // Browser kernel: tree_strong is pathological on large meshes (Disk Shooter 711k tris
+  // stalled >3min at 84% = support phase, 2026-12-30). Desktop Orca profile keeps strong;
+  // in-browser default tree completed headless. Normal supports are the fast fallback.
+  support_style: 'default',
   support_top_z_distance: 0.28,
   support_interface_top_layers: 3,
   support_interface_spacing: 0.25,
