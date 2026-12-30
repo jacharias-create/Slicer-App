@@ -39,6 +39,9 @@ export default function App() {
   const [analysis, setAnalysis] = useState(null)
   const [presetName, setPresetName] = useState('')
   const fileInput = useRef(null)
+  const [kernel, setKernel] = useState({ state: 'loading', pct: 0 }) // loading|ready|error
+  const [objectCount, setObjectCount] = useState(0)
+  const kernelTimer = useRef(null)
   const [bigMeshWarn, setBigMeshWarn] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [staleFor, setStaleFor] = useState(0)
@@ -82,7 +85,7 @@ export default function App() {
     setFile({ name: f.name, data: buf })
     setAnalysis(/\.stl$/i.test(f.name) ? analyzeStl(buf) : null)
     setResult(null)
-    setMountKey((k) => k + 1)
+    setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
     setNotice(`Loaded ${f.name}. Place it on the plate, then Slice.`)
   }
 
@@ -92,17 +95,42 @@ export default function App() {
     setFile({ name: f.name, data: buf })
     setAnalysis(analyzeStl(buf))
     setResult(null)
-    setMountKey((k) => k + 1)
+    setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
     setNotice('Calibration part loaded (plate + tower + wedge). Tap Slice.')
   }
+
+  // Kernel load watchdog: if no ready signal within 60s of mount/retry, offer retry.
+  useEffect(() => {
+    if (kernel.state !== 'loading') return
+    clearTimeout(kernelTimer.current)
+    kernelTimer.current = setTimeout(() => {
+      setKernel((k) => (k.state === 'loading' ? { state: 'error', pct: k.pct } : k))
+    }, 60000)
+    return () => clearTimeout(kernelTimer.current)
+  }, [kernel.state, mountKey])
 
   const onEvent = (e) => {
     if (e.type === 'slicing') { setSlicing(e.value); if (!e.value) { setProgress(0); setRate(0) } }
     else if (e.type === 'progress') { setProgress(e.value); if (Math.abs(e.value - lastProgress.current.value) > 0.001) lastProgress.current = { value: e.value, at: Date.now() } }
     else if (e.type === 'sliceRate') setRate(e.value)
-    else if (e.type === 'error') setNotice(`⚠ ${e.value}`)
+    else if (e.type === 'objects') setObjectCount(Array.isArray(e.value) ? e.value.length : 0)
+    else if (e.type === 'error') {
+      setNotice(`⚠ ${e.value}`)
+      if (/kernel|worker|wasm|memory/i.test(String(e.value))) setKernel((k) => ({ state: 'error', pct: k.pct }))
+    }
     else if (e.type === 'notice') setNotice(e.value)
-    else if (e.type === 'kernelLoad' && e.value != null) setNotice(`Loading slicing kernel… ${Math.round(e.value * 100)}%`)
+    else if (e.type === 'kernelLoad') {
+      // Viewer sends fraction while loading, then null when warm/ready.
+      // Previously null was ignored, leaving "Loading… 100%" stuck forever.
+      if (e.value == null) setKernel({ state: 'ready', pct: 100 })
+      else setKernel({ state: 'loading', pct: Math.round(e.value * 100) })
+    }
+  }
+
+  const retryKernel = () => {
+    setKernel({ state: 'loading', pct: 0 })
+    setMountKey((k) => k + 1)
+    setNotice('Reloading slicing kernel…')
   }
 
   const download = () => {
@@ -118,7 +146,7 @@ export default function App() {
 
   const cancel = () => {
     // Remounting the viewer kills the worker slice and re-imports the file.
-    setMountKey((k) => k + 1)
+    setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
     setSlicing(false); setProgress(0); setRate(0)
     setNotice('Slice cancelled.')
   }
@@ -182,7 +210,7 @@ export default function App() {
           onChange={(e) => { importFile(e.target.files?.[0]); e.target.value = '' }} />
         <button onClick={loadTestPart}>Test part</button>
         {!slicing
-          ? <button className="primary" disabled={!file} onClick={() => startSlice()}>Slice</button>
+          ? <button className="primary" disabled={!(file || objectCount > 0) || kernel.state === 'error'} onClick={() => startSlice()}>Slice</button>
           : <button className="danger" onClick={cancel}>Cancel</button>}
         <button disabled={!result?.gcode} onClick={download}>⬇ G-code</button>
       </div>
@@ -212,6 +240,11 @@ export default function App() {
           </div>
         </div>
       )}
+      <p className="kernel" role="status">
+        {kernel.state === 'ready' && '✓ Slicing kernel ready'}
+        {kernel.state === 'loading' && `Loading slicing kernel… ${kernel.pct}%`}
+        {kernel.state === 'error' && <>⚠ Slicing kernel didn't finish loading. <button onClick={retryKernel}>Retry kernel</button></>}
+      </p>
       {notice && <p className="notice">{notice}</p>}
       {stats && (
         <p className="stats">
