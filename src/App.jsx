@@ -6,6 +6,7 @@ import { PRINTERS } from './presets.js'
 import { analyzeStl, suggestions } from './analyze.js'
 import { testPartFile } from './testPart.js'
 import { estimateSeconds, compactGcode, thinGcodeForPreview } from './gcode.js'
+import StressPanel from './StressPanel.jsx'
 
 const SEGMENT_CAP = 500000 // preview budget: above this, 3D preview is guarded/thinned (phone WebGL)
 
@@ -39,6 +40,7 @@ export default function App() {
   const [progress, setProgress] = useState(0)
   const [rate, setRate] = useState(0)
   const [result, setResult] = useState(null)      // {stats, gcode, throughput}
+  const [sliceSettings, setSliceSettings] = useState(null) // settings snapshot at slice time
   const [notice, setNotice] = useState('')
   const [analysis, setAnalysis] = useState(null)
   const [presetName, setPresetName] = useState('')
@@ -241,7 +243,7 @@ export default function App() {
           sliceRequest={sliceToken}
           onEvent={onEvent}
           onSliced={(r) => {
-            setResult(r)
+            setResult(r); setSliceSettings(settings)
             const segs = r.stats?.path_segments || 0
             if (segs > SEGMENT_CAP) { setPreviewMode('guarded'); setNotice(`Sliced (${segs.toLocaleString()} segments). Preview guarded — download is ready, or restore a thinned preview.`) }
             else setNotice('Sliced. Scrub layers in Preview, then download G-code.')
@@ -305,7 +307,7 @@ export default function App() {
       )}
 
       <nav className="tabs">
-        {[['settings', 'Settings'], ['presets', 'Presets'], ['tips', 'Tips / AI'], ['status', 'Status']].map(([id, label]) => (
+        {[['settings', 'Settings'], ['stress', 'Stress'], ['presets', 'Presets'], ['tips', 'Tips / AI'], ['status', 'Status']].map(([id, label]) => (
           <button key={id} className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>{label}</button>
         ))}
       </nav>
@@ -360,6 +362,8 @@ export default function App() {
           </div>
         )}
 
+        {tab === 'stress' && <StressPanel file={file} settings={settings} sliceResult={result} sliceSettings={sliceSettings} />}
+
         {tab === 'presets' && (
           <div>
             <p className="hint">Printer presets set bed, temps and process together. Your edits auto-save on this device.</p>
@@ -397,9 +401,9 @@ export default function App() {
           <div>
             <h3>Honest status</h3>
             <ul>
-              <li><strong>Implemented:</strong> real OrcaSlicer WASM kernel slicing in-browser (three-slicer), STL/3MF/OBJ import, plate placement, multi-printer presets, editable basics, tree/normal supports, layer preview with feature colors, G-code download, local preset saving, PWA offline cache.</li>
-              <li><strong>Partial:</strong> support painting exists in the viewer brush tools but is untested by us on phone; geometry tips analyze binary STL only; cancel restarts the viewer; no COLPIC preview embed yet (Neptune screen preview needs the server-side step).</li>
-              <li><strong>Planned:</strong> stress testing (push/pull/weight on raw + sliced part), weak-layer analyzer migration from Mobile CAD, send-to-slicer from Mobile CAD, server-side Orca fallback for huge plates.</li>
+              <li><strong>Implemented:</strong> real OrcaSlicer WASM kernel slicing in-browser (three-slicer), STL/3MF/OBJ import, plate placement, multi-printer presets, editable basics, tree/normal supports, layer preview with feature colors, G-code download, local preset saving, PWA offline cache, stress testing (voxel-lattice estimate: push/pull/weight, raw + sliced walls/infill, material presets, heatmap, safety factor, compare runs).</li>
+              <li><strong>Partial:</strong> support painting exists in the viewer brush tools but is untested by us on phone; geometry tips analyze binary STL only; cancel restarts the viewer; no COLPIC preview embed yet (Neptune screen preview needs the server-side step). Stress test is a simplified estimate (bbox load/fixed faces, 3MF component transforms not applied, models loaded via viewer toolbar not accessible to it) — compare orientations/settings, don't certify parts with it.</li>
+              <li><strong>Planned:</strong> weak-layer analyzer migration from Mobile CAD, send-to-slicer from Mobile CAD, server-side Orca fallback for huge plates.</li>
             </ul>
             <h3>License</h3>
             <p className="hint">Slicing kernel: three-slicer (AGPL-3.0-or-later), derived from OrcaSlicer. Viewer: three-slicer-viewer (MIT). This app is AGPL-3.0-or-later; source must be offered to users — repo link goes here once published. Free, no paid options, no personal data collected.</p>

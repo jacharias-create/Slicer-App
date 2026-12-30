@@ -34,3 +34,8 @@ li { margin-bottom: 8px; line-height: 1.45; }
 
 .preview-guard{height:100%;display:flex;flex-direction:column;justify-content:center;gap:10px;padding:20px;line-height:1.5}
 .preview-guard p{color:#d1d5db;margin:0}
+
+.stress-canvas{width:100%;height:340px;border-radius:12px;touch-action:none;display:block;margin-top:10px}
+.tabs button.on{background:#2563eb}
+.actions button.on{background:#2563eb;border-color:#2563eb}
+input[type=range]{padding:0}
