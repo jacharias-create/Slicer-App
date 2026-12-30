@@ -1,0 +1,1 @@
+{"background_color":"#111827","description":"Free in-browser 3D print slicer (OrcaSlicer WASM kernel)","display":"standalone","icons":[{"purpose":"any","sizes":"any","src":"/icon.svg","type":"image/svg+xml"}],"name":"Slicer","short_name":"Slicer","start_url":"/","theme_color":"#111827"}

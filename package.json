@@ -1,0 +1,29 @@
+{
+  "name": "slicer-app",
+  "version": "0.1.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test:kernel": "node test-kernel.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "AGPL-3.0-or-later",
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.160.1",
+    "three-slicer": "^0.5.1",
+    "three-slicer-viewer": "^0.5.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.4.0",
+    "playwright-core": "^1.66.1",
+    "puppeteer-core": "^26.3.0",
+    "vite": "^8.4.6"
+  },
+  "private": true
+}
