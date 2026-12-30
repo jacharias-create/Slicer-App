@@ -5,6 +5,9 @@ import { bundledCatalog } from 'three-slicer/settings'
 import { PRINTERS } from './presets.js'
 import { analyzeStl, suggestions } from './analyze.js'
 import { testPartFile } from './testPart.js'
+import { estimateSeconds, compactGcode, thinGcodeForPreview } from './gcode.js'
+
+const SEGMENT_CAP = 500000 // preview budget: above this, 3D preview is guarded/thinned (phone WebGL)
 
 // Module-level: useSlicer is a hook, identity must not change between renders.
 const slicer = (deps) => useSlicer({ ...deps, makeWorker: makeSlicerWorker })
@@ -25,7 +28,8 @@ const fmtTime = (s) => {
 
 export default function App() {
   const [printerId, setPrinterId] = useState(() => load(LS_PRINTER, 'neptune4'))
-  const [settings, setSettings] = useState(() => { const s = load(LS_SETTINGS, PRINTERS[0].settings); return s.support_style === 'tree_strong' ? { ...s, support_style: 'default' } : s })
+  const [settings, setSettings] = useState(() => { const s = load(LS_SETTINGS, PRINTERS[0].settings); const m = s.support_style === 'tree_strong' ? { ...s, support_style: 'default' } : s
+    return m.enable_arc_fitting == null ? { ...m, enable_arc_fitting: 1 } : m })
   const [savedPresets, setSavedPresets] = useState(() => load(LS_PRESETS, []))
   const [tab, setTab] = useState('settings')
   const [file, setFile] = useState(null)          // {name, data:ArrayBuffer} | File
@@ -46,6 +50,11 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0)
   const [staleFor, setStaleFor] = useState(0)
   const sliceStart = useRef(0)
+  const [previewMode, setPreviewMode] = useState('viewer') // viewer|guarded|thinned
+  const [previewCrashed, setPreviewCrashed] = useState(false)
+  const [thinInfo, setThinInfo] = useState(null)
+  const [thinnedGcode, setThinnedGcode] = useState(null)
+  const viewportRef = useRef(null)
   const lastProgress = useRef({ value: 0, at: 0 })
 
   useEffect(() => { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)) }, [settings])
@@ -84,7 +93,7 @@ export default function App() {
     const buf = await f.arrayBuffer()
     setFile({ name: f.name, data: buf })
     setAnalysis(/\.stl$/i.test(f.name) ? analyzeStl(buf) : null)
-    setResult(null)
+    setResult(null); setPreviewMode('viewer'); setPreviewCrashed(false); setThinInfo(null); setThinnedGcode(null)
     setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
     setNotice(`Loaded ${f.name}. Place it on the plate, then Slice.`)
   }
@@ -94,7 +103,7 @@ export default function App() {
     const buf = await f.arrayBuffer()
     setFile({ name: f.name, data: buf })
     setAnalysis(analyzeStl(buf))
-    setResult(null)
+    setResult(null); setPreviewMode('viewer'); setPreviewCrashed(false); setThinInfo(null); setThinnedGcode(null)
     setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
     setNotice('Calibration part loaded (plate + tower + wedge). Tap Slice.')
   }
@@ -136,7 +145,7 @@ export default function App() {
   const download = () => {
     if (!result?.gcode) return
     const base = (file?.name || 'plate').replace(/\.(stl|3mf|obj)$/i, '')
-    const blob = new Blob([result.gcode], { type: 'text/plain' })
+    const blob = new Blob([compactGcode(result.gcode)], { type: 'text/plain' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = `${base}.gcode`
@@ -147,8 +156,29 @@ export default function App() {
   const cancel = () => {
     // Remounting the viewer kills the worker slice and re-imports the file.
     setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
-    setSlicing(false); setProgress(0); setRate(0)
+    setSlicing(false); setProgress(0); setRate(0); setPreviewMode('viewer'); setPreviewCrashed(false)
     setNotice('Slice cancelled.')
+  }
+
+  // WebGL context loss (phone GPU OOM on huge previews): keep result/download,
+  // offer restore with a thinned preview instead of a white canvas.
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const onLost = (e) => { e.preventDefault(); setPreviewCrashed(true) }
+    el.addEventListener('webglcontextlost', onLost, true)
+    return () => el.removeEventListener('webglcontextlost', onLost, true)
+  }, [previewMode, mountKey])
+
+  const showThinnedPreview = () => {
+    if (!result?.gcode) return
+    const t = thinGcodeForPreview(result.gcode, 450000)
+    setThinInfo(t); setThinnedGcode(t.gcode); setPreviewCrashed(false)
+    setPreviewMode('thinned'); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
+  }
+  const backToPrepare = () => {
+    setPreviewMode('viewer'); setPreviewCrashed(false); setThinnedGcode(null)
+    setObjectCount(0); setKernel({ state: 'loading', pct: 0 }); setMountKey((k) => k + 1)
   }
 
   const triangles = analysis?.triangles || 0
@@ -172,7 +202,7 @@ export default function App() {
 
   const tips = suggestions(analysis, settings, bed)
   const copyPrompt = async () => {
-    const text = `Help me tune this 3D print slice.\nPrinter: ${printer.name}\nPart: ${file?.name || '(none loaded)'}${analysis ? `, ${analysis.size.map((v) => v.toFixed(1)).join('×')}mm, overhang ${analysis.overhangPct.toFixed(1)}%` : ''}\nSettings: ${JSON.stringify(settings)}\n${stats ? `Result: ${stats.layers} layers, est ${fmtTime(stats.time_estimate)}, ${grams?.toFixed(1)}g\n` : ''}What would you change for strength / quality / speed, and why?`
+    const text = `Help me tune this 3D print slice.\nPrinter: ${printer.name}\nPart: ${file?.name || '(none loaded)'}${analysis ? `, ${analysis.size.map((v) => v.toFixed(1)).join('×')}mm, overhang ${analysis.overhangPct.toFixed(1)}%` : ''}\nSettings: ${JSON.stringify(settings)}\n${stats ? `Result: ${stats.layers} layers, est ${fmtTime(estimateSeconds(stats, result?.gcode, settings)?.seconds)}, ${grams?.toFixed(1)}g\n` : ''}What would you change for strength / quality / speed, and why?`
     try { await navigator.clipboard.writeText(text); setNotice('Prompt copied — paste it to Muse.') }
     catch { setNotice('Clipboard blocked here — long-press to copy from a desktop browser instead.') }
   }
@@ -189,20 +219,40 @@ export default function App() {
         </select>
       </header>
 
-      <div className="viewport">
+      <div className="viewport" ref={viewportRef}>
+        {previewMode === 'guarded' || previewCrashed ? (
+          <div className="preview-guard">
+            <strong>{previewCrashed ? 'Preview crashed (graphics memory) — your slice is safe.' : 'Slice done — 3D preview paused to protect your phone.'}</strong>
+            <p>{stats?.path_segments ? `${stats.path_segments.toLocaleString()} toolpath segments is a lot for phone graphics. ` : ''}G-code download below works either way. Restore shows a thinned preview (display only — download stays full detail).</p>
+            <div className="actions">
+              <button className="primary" onClick={showThinnedPreview}>Restore thinned preview</button>
+              <button onClick={backToPrepare}>Back to prepare</button>
+            </div>
+          </div>
+        ) : (
         <Viewport
           key={mountKey}
           slicer={slicer}
           catalog={bundledCatalog}
           settings={settings}
           setSettings={setSettings}
-          files={file ? [file] : undefined}
+          files={previewMode === 'thinned' ? undefined : (file ? [file] : undefined)}
+          gcode={previewMode === 'thinned' ? thinnedGcode : undefined}
           sliceRequest={sliceToken}
           onEvent={onEvent}
-          onSliced={(r) => { setResult(r); setNotice('Sliced. Scrub layers in Preview, then download G-code.') }}
+          onSliced={(r) => {
+            setResult(r)
+            const segs = r.stats?.path_segments || 0
+            if (segs > SEGMENT_CAP) { setPreviewMode('guarded'); setNotice(`Sliced (${segs.toLocaleString()} segments). Preview guarded — download is ready, or restore a thinned preview.`) }
+            else setNotice('Sliced. Scrub layers in Preview, then download G-code.')
+          }}
           panels={{ sidebar: false }}
         />
+        )}
       </div>
+      {previewMode === 'thinned' && thinInfo && (
+        <p className="notice">Preview thinned for display: {thinInfo.kept.toLocaleString()} of {thinInfo.total.toLocaleString()} segments shown. Downloaded G-code is full detail. <button onClick={backToPrepare}>Back to prepare</button></p>
+      )}
 
       <div className="actions">
         <button onClick={() => fileInput.current?.click()}>📂 Open STL/3MF</button>
@@ -210,7 +260,7 @@ export default function App() {
           onChange={(e) => { importFile(e.target.files?.[0]); e.target.value = '' }} />
         <button onClick={loadTestPart}>Test part</button>
         {!slicing
-          ? <button className="primary" disabled={!(file || objectCount > 0) || kernel.state === 'error'} onClick={() => startSlice()}>Slice</button>
+          ? <button className="primary" disabled={!(file || objectCount > 0) || kernel.state === 'error' || previewMode !== 'viewer' || previewCrashed} onClick={() => startSlice()}>Slice</button>
           : <button className="danger" onClick={cancel}>Cancel</button>}
         <button disabled={!result?.gcode} onClick={download}>⬇ G-code</button>
       </div>
@@ -248,7 +298,7 @@ export default function App() {
       {notice && <p className="notice">{notice}</p>}
       {stats && (
         <p className="stats">
-          {stats.layers} layers · est {fmtTime(stats.time_estimate)} · {grams != null ? `${grams.toFixed(1)}g` : ''}
+          {stats.layers} layers · est {(() => { const e = estimateSeconds(stats, result.gcode, settings); return e ? `${e.approx ? '~' : ''}${fmtTime(e.seconds)}` : '—' })()} · {grams != null ? `${grams.toFixed(1)}g` : ''}{stats.path_segments ? ` · ${stats.path_segments.toLocaleString()} segments` : ''}
           {result.throughput ? ` · sliced in ${(result.throughput.ms / 1000).toFixed(1)}s` : ''}
           {stats.over_bed_model ? ' · ⚠ model extends beyond bed' : ''}
         </p>
@@ -288,6 +338,11 @@ export default function App() {
             <Field label="Interface spacing mm"><input type="number" step="0.05" value={num('support_interface_spacing', 0.25)} onChange={(e) => set('support_interface_spacing', +e.target.value)} /></Field>
             <Field label="Brim mm"><input type="number" min="0" max="20" value={num('brim_width', 5)} onChange={(e) => set('brim_width', +e.target.value)} /></Field>
             <Field label="Brim gap mm"><input type="number" step="0.1" value={num('brim_object_gap', 0.4)} onChange={(e) => set('brim_object_gap', +e.target.value)} /></Field>
+            <Field label="Arc fitting (smaller G-code)">
+              <select value={settings.enable_arc_fitting ? 'on' : 'off'} onChange={(e) => set('enable_arc_fitting', e.target.value === 'on' ? 1 : 0)}>
+                <option value="on">On</option><option value="off">Off</option>
+              </select>
+            </Field>
             <Field label="Seam">
               <select value={settings.seam_position || 'aligned'} onChange={(e) => set('seam_position', e.target.value)}>
                 {['aligned', 'back', 'nearest', 'random'].map((p) => <option key={p}>{p}</option>)}

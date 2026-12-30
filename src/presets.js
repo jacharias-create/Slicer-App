@@ -42,6 +42,10 @@ const process = {
   sparse_infill_speed: 100,
   initial_layer_speed: 30,
   travel_speed: 150,
+  // Arc fitting: curves become G2/G3 instead of hundreds of tiny G1s —
+  // roughly halves segment count and G-code size on curvy parts (verified
+  // headless 2026-12-30). Klipper/Marlin both handle arcs.
+  enable_arc_fitting: 1,
 }
 
 export const PRINTERS = [
